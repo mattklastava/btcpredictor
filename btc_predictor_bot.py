@@ -41,7 +41,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
-BOT_TOKEN     = os.environ.get("BOT_TOKEN", "9063578295:AAHVDmenJ7KkqX7IkDsdo4B-No3wAfel9-Q")
+BOT_TOKEN     = os.environ.get("BOT_TOKEN", "")
 BINANCE_BASE  = os.environ.get("BINANCE_BASE", "https://api.binance.com")
 SYMBOL        = "BTCUSDT"
 WINDOW_SEC    = 300                      # 5-minute market
@@ -125,17 +125,45 @@ class PriceBuffer:
 
 PRICES = PriceBuffer()
 
+async def fetch_live_price(session):
+    """Fetch a fresh BTC/USD spot quote, using independent public providers."""
+    providers = (
+        ("Coinbase", "https://api.coinbase.com/v2/prices/BTC-USD/spot", "coinbase"),
+        ("Kraken", "https://api.kraken.com/0/public/Ticker", "kraken"),
+    )
+    errors = []
+    for name, url, kind in providers:
+        try:
+            params = {"pair": "XBTUSD"} if kind == "kraken" else None
+            timeout = aiohttp.ClientTimeout(total=5)
+            async with session.get(url, params=params, timeout=timeout) as r:
+                r.raise_for_status()
+                payload = await r.json()
+            if kind == "coinbase":
+                price = float(payload["data"]["amount"])
+            else:
+                if payload.get("error"):
+                    raise RuntimeError(",".join(payload["error"]))
+                ticker = next(iter(payload["result"].values()))
+                price = float(ticker["c"][0])
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError(f"invalid price: {price}")
+            PRICES.put(time.time(), price)
+            return price
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    raise RuntimeError("All live BTC price providers failed: " + "; ".join(errors))
+
+
 async def price_poller():
-    """Poll Binance spot ticker every second to keep a synchronized price tape."""
-    async with aiohttp.ClientSession() as s:
+    """Poll independent public BTC/USD feeds and keep the latest valid quote."""
+    timeout = aiohttp.ClientTimeout(total=6)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
             try:
-                async with s.get(f"{BINANCE_BASE}/api/v3/ticker/price",
-                                 params={"symbol": SYMBOL}, timeout=6) as r:
-                    js = await r.json()
-                    PRICES.put(time.time(), js["price"])
-            except Exception as e:
-                log.warning("ticker poll error: %s", e)
+                await fetch_live_price(session)
+            except Exception as exc:
+                log.warning("live price poll failed: %s", exc)
             await asyncio.sleep(1)
 
 # --------------------------------------------------------------------------- #
@@ -472,7 +500,7 @@ def render_chart(candles, window_start, start_price, snap):
     for s in ax.spines.values(): s.set_visible(False)
 
     title = (f"BTC/USD · 5-Min Market · "
-             f"Now ${snap['price']:,.1f} ({snap['delta_pct']:++.3f}%)  |  "
+             f"Now ${snap['price']:,.1f} ({snap['delta_pct']:+.3f}%)  |  "
              f"AI: {snap['decision']}")
     ax.set_title(title, color="white", fontsize=12, pad=12, loc="left")
     ax.legend(facecolor=BG, labelcolor="white", edgecolor=GRID, loc="upper left")
@@ -534,9 +562,7 @@ async def make_prediction(app, window_start, mode="scheduled"):
     remaining = window_end - now
 
     async with aiohttp.ClientSession() as session:
-        live = PRICES.last or (await (await session.get(
-            f"{BINANCE_BASE}/api/v3/ticker/price",
-            params={"symbol": SYMBOL})).json())["price"]
+        live = await fetch_live_price(session)
         candles = await fetch_klines(session)
         start_price = await price_at_window_boundary(session, window_start)
         if start_price is None:  # fallback: previous closed candle's close
@@ -697,11 +723,16 @@ async def cmd_dashboard(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     ws = int(now) // WINDOW_SEC * WINDOW_SEC
     we = ws + WINDOW_SEC
     async with aiohttp.ClientSession() as session:
-        candles = await fetch_klines(session)
-        sp = await price_at_window_boundary(session, ws)
-    live = PRICES.last
-    if sp is None or live is None:
-        await update.message.reply_text("⏳ Warming up price feed, try again in ~10s.")
+        try:
+            candles = await fetch_klines(session)
+            sp = await price_at_window_boundary(session, ws)
+            live = await fetch_live_price(session)
+        except Exception as exc:
+            log.warning("dashboard market-data error: %s", exc)
+            await update.message.reply_text("⚠️ Live BTC price is temporarily unavailable. Please try again shortly.")
+            return
+    if sp is None:
+        await update.message.reply_text("⚠️ Market start price is unavailable. Please try again shortly.")
         return
     snap = analyze(candles, live, we - now, sp)
     txt = build_dashboard(snap, ws, sp)
@@ -742,8 +773,8 @@ async def post_init(app: Application):
     log.info("Bot initialized; supervisor + price poller running.")
 
 def main():
-    if BOT_TOKEN.startswith("PUT-YOUR"):
-        raise SystemExit("Set the BOT_TOKEN environment variable first.")
+    if not BOT_TOKEN:
+        raise SystemExit("Set the BOT_TOKEN environment variable before starting the bot.")
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "help"], lambda u, c:
         cmd_start(u, c) if u.message.text.startswith("/start") else cmd_help(u, c)))
